@@ -18,6 +18,7 @@
 //
 
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -132,7 +133,17 @@ namespace uranite::lsp::cst {
 							return result;
 						}
 
-						// Multi-line brace import blocks: opener on a preceding
+						// Complete type names after heritage keywords even when an
+					// incomplete declaration falls out of the CST type node.
+					for( const std::string& keyword : { "extends ", "implements " } ) {
+						const std::size_t position = trimmed.find( keyword );
+						if( position != std::string::npos && col >= first + position + keyword.size() ) {
+							result.kind = CompletionContextKind::TypeAnnotation;
+							return result;
+						}
+					}
+
+					// Multi-line brace import blocks: opener on a preceding
 						// line, cursor on any line before the matching close brace.
 						if( allLines.size() > 1 && line > 0 ) {
 							for( uint32_t back = 1; back <= 30 && line >= back; back++ ) {
@@ -141,10 +152,11 @@ namespace uranite::lsp::cst {
 								const std::string trimmedOpener = firstNonSpace == std::string::npos ? "" : opener.substr( firstNonSpace );
 								if( trimmedOpener.rfind( "from ", 0 ) == 0 ) {
 									const std::size_t importPos = trimmedOpener.find( " import" );
-									if( importPos != std::string::npos && trimmedOpener.find( '{' ) != std::string::npos ) {
-										// Confirm the cursor is before the close brace.
-										uint32_t closeLine = line;
-										for( uint32_t forward = line; forward < allLines.size(); forward++ ) {
+									if( importPos != std::string::npos && trimmedOpener.find( '{' ) != std::string::npos &&
+									    trimmedOpener.find( '}' ) == std::string::npos ) {
+										const uint32_t openLine = line - back;
+										uint32_t closeLine = std::numeric_limits<uint32_t>::max();
+										for( uint32_t forward = openLine + 1; forward < allLines.size(); forward++ ) {
 											if( allLines[ forward ].find( '}' ) != std::string::npos ) { closeLine = forward; break; }
 										}
 										if( line <= closeLine ) {
@@ -250,11 +262,14 @@ namespace uranite::lsp::cst {
 				return result;
 			}
 
-			if( std::strcmp( t, "member_access_expression" ) == 0 ||
-			    std::strcmp( t, "field_access" ) == 0 ||
-			    std::strcmp( t, "attribute" ) == 0 ) {
+			if( ( std::strcmp( t, "member_access_expression" ) == 0 ||
+			      std::strcmp( t, "field_access" ) == 0 ||
+			      std::strcmp( t, "attribute" ) == 0 ) &&
+			    result.prefix.find( '.' ) != std::string::npos ) {
 				result.kind = CompletionContextKind::MemberAccess;
 				result.afterDot = true;
+				const std::size_t dot = result.prefix.rfind( '.' );
+				result.prefix = result.prefix.substr( dot + 1 );
 				return result;
 			}
 
@@ -325,7 +340,7 @@ namespace uranite::lsp::cst {
 						std::string before = lineText.substr( 0, col );
 						std::size_t first = before.find_first_not_of( " \t" );
 						std::string trimmed = ( first == std::string::npos ) ? "" : before.substr( first );
-						if( trimmed.empty() || trimmed == result.prefix ) {
+						if( ( trimmed.empty() || trimmed == result.prefix ) && result.prefix.find( '.' ) == std::string::npos ) {
 							result.kind = CompletionContextKind::Keyword;
 							return result;
 						}
@@ -335,6 +350,14 @@ namespace uranite::lsp::cst {
 					lineStart = i + 1;
 				}
 			}
+		}
+
+		if( result.prefix.find( '.' ) != std::string::npos ) {
+			const std::size_t dot = result.prefix.rfind( '.' );
+			result.kind = CompletionContextKind::MemberAccess;
+			result.afterDot = true;
+			result.prefix = result.prefix.substr( dot + 1 );
+			return result;
 		}
 
 		result.kind = CompletionContextKind::Identifier;
