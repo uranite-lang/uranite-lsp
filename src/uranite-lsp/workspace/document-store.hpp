@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "uranite-lsp/cst/parse-session.hpp"
 #include "uranite-lsp/cst/query-set.hpp"
@@ -45,6 +46,7 @@ namespace uranite::lsp::workspace {
 
 			DocumentEntry* get( const std::string& uri );
 			const DocumentEntry* get( const std::string& uri ) const;
+			std::vector<std::string> openUris() const;
 
 		private:
 			std::map<std::string, std::shared_ptr<DocumentEntry>> entries;
