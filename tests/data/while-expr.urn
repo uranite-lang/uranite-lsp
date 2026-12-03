@@ -1,0 +1,17 @@
+package testing
+
+public class Parser:
+	public I64 count = 0
+
+	public function expressionBoolean( self ) -> Boolean:
+		self.count += 1
+		return self.count < 3
+
+	public function parse( self ) -> Void:
+		while self.expressionBoolean():
+			pass
+
+public function main() -> I32:
+	Parser parser = new Parser()
+	parser.parse()
+	return 0
