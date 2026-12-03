@@ -72,6 +72,7 @@ namespace uranite::lsp::server {
 			void handle( const jsonrpc::Message& msg );
 			std::shared_ptr<semantic::QueryService> queryServiceFor( const std::string& uri ) const;
 			void runAnalysis( const std::string& uri );
+			void invalidateAndReanalyzeOpenDocuments();
 			void analyzeAndPublish( const std::string& uri, const std::string& text, uint64_t generation );
 	};
 
