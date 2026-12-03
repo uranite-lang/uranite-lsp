@@ -835,6 +835,227 @@ namespace uranite::lsp::semantic {
 			return open == std::string::npos ? "" : text.substr( open );
 		}
 
+
+		bool identifierCharacter( char ch ) {
+			return ( ch >= 'a' && ch <= 'z' ) || ( ch >= 'A' && ch <= 'Z' ) ||
+			       ( ch >= '0' && ch <= '9' ) || ch == '_';
+		}
+
+		std::size_t enclosingOpenParen( const std::string& lineText, std::size_t cursor ) {
+			std::size_t depth = 0;
+			for( std::size_t i = cursor; i > 0; i-- ) {
+				const char ch = lineText[ i - 1 ];
+				if( ch == ')' ) depth++;
+				else if( ch == '(' ) {
+					if( depth == 0 ) return i - 1;
+					depth--;
+				}
+			}
+			return std::string::npos;
+		}
+
+		std::string currentCallName( const std::string& source, uint32_t line, uint32_t col ) {
+			const std::string lineText = lineTextAt( source, line );
+			const std::size_t cursor = std::min<std::size_t>( col, lineText.size() );
+			const std::size_t open = enclosingOpenParen( lineText, cursor );
+			if( open == std::string::npos ) return "";
+			std::string callee = trim( lineText.substr( 0, open ) );
+			if( callee.rfind( "new ", 0 ) == 0 ) callee = trim( callee.substr( 4 ) );
+			std::size_t end = callee.size();
+			while( end > 0 && identifierCharacter( callee[ end - 1 ] ) == false ) end--;
+			std::size_t start = end;
+			while( start > 0 && identifierCharacter( callee[ start - 1 ] ) ) start--;
+			return callee.substr( start, end - start );
+		}
+
+		std::set<std::string> keywordArgumentsBefore( const std::string& source, uint32_t line, uint32_t col ) {
+			std::set<std::string> names;
+			const std::string lineText = lineTextAt( source, line );
+			const std::size_t cursor = std::min<std::size_t>( col, lineText.size() );
+			const std::size_t open = enclosingOpenParen( lineText, cursor );
+			if( open == std::string::npos ) return names;
+			for( std::size_t i = open + 1; i < cursor; ) {
+				if( identifierCharacter( lineText[ i ] ) == false ) { i++; continue; }
+				std::size_t end = i + 1;
+				while( end < cursor && identifierCharacter( lineText[ end ] ) ) end++;
+				std::size_t next = end;
+				while( next < cursor && ( lineText[ next ] == ' ' || lineText[ next ] == '\t' ) ) next++;
+				if( next < cursor && lineText[ next ] == '=' &&
+				    ( next + 1 >= cursor || lineText[ next + 1 ] != '=' ) ) {
+					names.insert( lineText.substr( i, end - i ) );
+				}
+				i = end;
+			}
+			return names;
+		}
+
+		struct SourceLine {
+			std::string text;
+			std::size_t start = 0;
+		};
+
+		std::vector<SourceLine> sourceLines( const std::string& source ) {
+			std::vector<SourceLine> lines;
+			std::size_t start = 0;
+			while( start <= source.size() ) {
+				const std::size_t end = source.find( '\n', start );
+				SourceLine line;
+				line.start = start;
+				line.text = source.substr( start, ( end == std::string::npos ? source.size() : end ) - start );
+				lines.push_back( std::move( line ) );
+				if( end == std::string::npos ) break;
+				start = end + 1;
+			}
+			return lines;
+		}
+
+		std::vector<std::string> importedNames( const std::string& value ) {
+			std::vector<std::string> names;
+			std::string current;
+			for( char ch : value ) {
+				if( ch == ',' ) {
+					if( trim( current ).empty() == false ) names.push_back( trim( current ) );
+					current.clear();
+				}
+				else current.push_back( ch );
+			}
+			if( trim( current ).empty() == false ) names.push_back( trim( current ) );
+			for( std::string& name : names ) {
+				name.erase( std::remove( name.begin(), name.end(), '{' ), name.end() );
+				name.erase( std::remove( name.begin(), name.end(), '}' ), name.end() );
+				const std::size_t as = name.find( " as " );
+				if( as != std::string::npos ) name = trim( name.substr( 0, as ) );
+				name = trim( name );
+			}
+			return names;
+		}
+
+		struct ImportBlock {
+			bool found = false;
+			bool importAll = false;
+			std::size_t openLine = 0;
+			std::size_t closeLine = 0;
+			std::string itemIndent;
+			std::vector<std::string> names;
+		};
+
+		ImportBlock findImportBlock( const std::string& source, const std::string& moduleName ) {
+			ImportBlock result;
+			const std::vector<SourceLine> lines = sourceLines( source );
+			for( std::size_t i = 0; i < lines.size(); i++ ) {
+				const std::string cleaned = trim( lines[ i ].text );
+				if( cleaned.rfind( "from ", 0 ) != 0 ) continue;
+				const std::size_t importPos = cleaned.find( " import" );
+				if( importPos == std::string::npos || trim( cleaned.substr( 5, importPos - 5 ) ) != moduleName ) continue;
+				result.found = true;
+				result.openLine = i;
+				result.closeLine = i;
+				std::string rest = trim( cleaned.substr( importPos + 7 ) );
+				if( rest == "*" ) { result.importAll = true; return result; }
+				if( rest.rfind( "{", 0 ) != 0 ) {
+					result.names = importedNames( rest );
+					return result;
+				}
+				const std::size_t openBrace = lines[ i ].text.find( '{' );
+				const std::size_t closeBrace = lines[ i ].text.find( '}', openBrace == std::string::npos ? 0 : openBrace + 1 );
+				if( closeBrace != std::string::npos ) {
+					result.names = importedNames( lines[ i ].text.substr( openBrace + 1, closeBrace - openBrace - 1 ) );
+					return result;
+				}
+				std::string content;
+				for( std::size_t j = i + 1; j < lines.size(); j++ ) {
+					const std::size_t close = lines[ j ].text.find( '}' );
+					if( close != std::string::npos ) {
+						content += lines[ j ].text.substr( 0, close ) + "\n";
+						result.closeLine = j;
+						break;
+					}
+					content += lines[ j ].text + "\n";
+					if( trim( lines[ j ].text ).empty() == false && result.itemIndent.empty() ) {
+						const std::size_t first = lines[ j ].text.find_first_not_of( " \t" );
+						if( first != std::string::npos ) result.itemIndent = lines[ j ].text.substr( 0, first );
+					}
+				}
+				if( result.itemIndent.empty() ) {
+					const std::size_t first = lines[ i ].text.find_first_not_of( " \t" );
+					result.itemIndent = first == std::string::npos ? "\t" : lines[ i ].text.substr( 0, first ) + "\t";
+				}
+				result.names = importedNames( content );
+				return result;
+			}
+			return result;
+		}
+
+		bool symbolAlreadyImported( const std::string& source, const std::string& moduleName, const std::string& symbolName ) {
+			const ImportBlock block = findImportBlock( source, moduleName );
+			if( block.found && ( block.importAll || std::find( block.names.begin(), block.names.end(), symbolName ) != block.names.end() ) ) return true;
+			const std::vector<SourceLine> lines = sourceLines( source );
+			for( const SourceLine& line : lines ) {
+				const std::string cleaned = trim( line.text );
+				if( cleaned.rfind( "import ", 0 ) != 0 || cleaned.rfind( "from ", 0 ) == 0 ) continue;
+				std::string current;
+				auto inspect = [ & ]( const std::string& raw ) {
+					const std::string item = trim( raw );
+					if( item.empty() ) return false;
+					const std::size_t as = item.find( " as " );
+					const std::string original = trim( item.substr( 0, as ) );
+					const std::string alias = as == std::string::npos ? "" : trim( item.substr( as + 4 ) );
+					const std::size_t dot = original.rfind( '.' );
+					const std::string base = dot == std::string::npos ? original : original.substr( dot + 1 );
+					return base == symbolName || ( alias.empty() == false && alias == symbolName );
+				};
+				for( char ch : cleaned.substr( 7 ) ) {
+					if( ch == ',' ) {
+						if( inspect( current ) ) return true;
+						current.clear();
+					}
+					else current.push_back( ch );
+				}
+				if( inspect( current ) ) return true;
+			}
+			return false;
+		}
+
+		std::size_t importInsertLine( const std::string& source ) {
+			const std::vector<SourceLine> lines = sourceLines( source );
+			std::size_t packageLine = std::string::npos;
+			for( std::size_t i = 0; i < lines.size(); i++ ) {
+				if( trim( lines[ i ].text ).rfind( "package ", 0 ) == 0 ) { packageLine = i; break; }
+			}
+			std::size_t line = packageLine == std::string::npos ? 0 : packageLine + 1;
+			bool blockComment = false;
+			bool docstring = false;
+			while( line < lines.size() ) {
+				const std::string cleaned = trim( lines[ line ].text );
+				if( blockComment ) {
+					if( cleaned.find( "}#" ) != std::string::npos ) blockComment = false;
+					line++;
+					continue;
+				}
+				if( docstring ) {
+					if( cleaned.find( "\"\"\"" ) != std::string::npos ) docstring = false;
+					line++;
+					continue;
+				}
+				if( cleaned.empty() || ( cleaned.rfind( "#", 0 ) == 0 && cleaned.rfind( "#{", 0 ) != 0 ) ) {
+					line++;
+					continue;
+				}
+				if( cleaned.rfind( "#{", 0 ) == 0 ) {
+					blockComment = cleaned.find( "}#" ) == std::string::npos;
+					line++;
+					continue;
+				}
+				if( cleaned.rfind( "\"\"\"", 0 ) == 0 ) {
+					docstring = cleaned.find( "\"\"\"", 3 ) == std::string::npos;
+					line++;
+					continue;
+				}
+				break;
+			}
+			return line;
+		}
+
 	} // namespace
 
 	QueryService::QueryService( std::shared_ptr<FrontendResult> result, std::shared_ptr<SymbolIndex> index,
@@ -1136,9 +1357,9 @@ namespace uranite::lsp::semantic {
 			std::size_t parenDepth = 0;
 			auto inspect = [ & ]( const std::string& parameter ) {
 				std::string cleaned = trim( parameter );
-				for( const std::string& visibility : { "public", "private", "protect" } ) {
-					if( cleaned.rfind( visibility + " ", 0 ) == 0 ) {
-						cleaned = trim( cleaned.substr( visibility.size() + 1 ) );
+				for( const char* visibility : { "public", "private", "protect" } ) {
+					if( cleaned.rfind( std::string( visibility ) + " ", 0 ) == 0 ) {
+						cleaned = trim( cleaned.substr( std::strlen( visibility ) + 1 ) );
 						break;
 					}
 				}
@@ -1534,6 +1755,52 @@ namespace uranite::lsp::semantic {
 		return this->locationsFor( line, col, includeDeclaration );
 	}
 
+	std::optional<QueryCompletion::TextEdit> QueryService::autoImportEdit( const std::string& modulePath,
+	                                                                      const std::string& symbolName ) const {
+		if( modulePath.empty() || symbolName.empty() || this->text.empty() ) return std::nullopt;
+		if( symbolAlreadyImported( this->text, modulePath, symbolName ) ) return std::nullopt;
+		const ImportBlock block = findImportBlock( this->text, modulePath );
+		const std::vector<SourceLine> lines = sourceLines( this->text );
+		QueryCompletion::TextEdit edit;
+		if( block.found == false ) {
+			edit.startLine = static_cast<uint32_t>( importInsertLine( this->text ) );
+			edit.endLine = edit.startLine;
+			edit.startCol = 0;
+			edit.endCol = 0;
+			edit.newText = fmt::format( "from {} import {}\n", modulePath, symbolName );
+			return edit;
+		}
+		if( block.closeLine > block.openLine ) {
+			edit.startLine = static_cast<uint32_t>( block.closeLine );
+			edit.endLine = edit.startLine;
+			edit.startCol = 0;
+			edit.endCol = 0;
+			edit.newText = block.itemIndent + symbolName + ",\n";
+			return edit;
+		}
+		const std::string lineText = lines[ block.openLine ].text;
+		const std::size_t importPos = lineText.find( " import" );
+		const std::size_t openBrace = lineText.find( '{', importPos == std::string::npos ? 0 : importPos );
+		const std::size_t closeBrace = lineText.find( '}', openBrace == std::string::npos ? 0 : openBrace + 1 );
+		if( openBrace != std::string::npos && closeBrace == std::string::npos ) return std::nullopt;
+		std::size_t column = 0;
+		if( openBrace != std::string::npos && closeBrace != std::string::npos ) {
+			column = closeBrace;
+			const std::string content = trim( lineText.substr( openBrace + 1, closeBrace - openBrace - 1 ) );
+			edit.newText = content.empty() ? symbolName : ", " + symbolName;
+		}
+		else {
+			column = lineText.find_last_not_of( " \t\r" );
+			column = column == std::string::npos ? 0 : column + 1;
+			edit.newText = ", " + symbolName;
+		}
+		edit.startLine = static_cast<uint32_t>( block.openLine );
+		edit.endLine = edit.startLine;
+		edit.startCol = static_cast<uint32_t>( column );
+		edit.endCol = edit.startCol;
+		return edit;
+	}
+
 	std::vector<QueryCompletion> QueryService::completion( uint32_t line, uint32_t col ) const {
 		std::vector<QueryCompletion> output;
 		if( this->overlayStore == nullptr ) {
@@ -1557,6 +1824,65 @@ namespace uranite::lsp::semantic {
 			if( context.prefix.empty() ) return true;
 			return label.rfind( context.prefix, 0 ) == 0;
 		};
+		std::set<std::string> topLevelNames;
+		if( this->result != nullptr ) {
+			for( const auto& entry : this->result->moduleSymbols ) {
+				for( const auto& symbol : entry.second ) {
+					if( symbol != nullptr ) topLevelNames.insert( symbol->name );
+				}
+			}
+		}
+		if( this->index != nullptr && this->result != nullptr ) {
+			for( const IndexedSymbol* definition : this->index->allDefinitions() ) {
+				if( definition->isDefinition && definition->pathname == this->result->canonicalPath &&
+				    definition->container.empty() ) topLevelNames.insert( definition->name );
+			}
+		}
+		if( this->result != nullptr && this->result->program != nullptr ) {
+			for( const auto& declaration : this->result->program->declarations ) {
+				if( declaration == nullptr || declaration->source == nullptr ) continue;
+				const std::string filename = declaration->source->filename.empty() == false
+					? declaration->source->filename : declaration->source->pathname;
+				if( filename != this->result->canonicalPath ) continue;
+				switch( declaration->kind ) {
+					case ast::Node::Kind::FunctionDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::FunctionDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::ClassDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::ClassDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::StructDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::StructDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::EnumDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::EnumDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::InterfaceDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::InterfaceDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::TraitDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::TraitDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::TypeAliasDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::TypeAliasDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::ConstantDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::ConstantDeclaration&>( *declaration ).name ); break;
+					case ast::Node::Kind::ExternDeclaration:
+						topLevelNames.insert( static_cast<const ast::nodes::ExternDeclaration&>( *declaration ).name ); break;
+					default: break;
+				}
+			}
+		}
+		{
+			const std::string lineText = lineTextAt( this->text, line );
+			const std::string trimmedLine = trim( lineText );
+			if( trimmedLine.rfind( "package ", 0 ) == 0 && this->moduleGraph != nullptr ) {
+				const std::string partial = trim( trimmedLine.substr( 8 ) );
+				std::unordered_set<std::string> seen;
+				for( const std::string& root : this->moduleGraph->allModuleRoots() ) {
+					for( const std::string& name : this->moduleGraph->listModules( root ) ) {
+						if( partial.empty() == false && name.rfind( partial, 0 ) != 0 ) continue;
+						if( seen.insert( name ).second ) addCompletion( name, 9, "module", name, 0 );
+					}
+				}
+				return output;
+			}
+		}
+
 		if( context.kind == cst::CompletionContextKind::ImportPath ||
 		    context.kind == cst::CompletionContextKind::ImportSymbol ) {
 			std::string lineText;
@@ -1864,7 +2190,14 @@ namespace uranite::lsp::semantic {
 			try {
 				const FrontendResult analysis = frontend.analyze( this->uri, this->text, request );
 				for( const CompletionItem& item : analysis.completions ) {
-					if( shouldIncludeForContext( item ) ) {
+					bool include = shouldIncludeForContext( item );
+					if( context.kind == cst::CompletionContextKind::MemberAccess ) {
+						include = ( item.kind == uranite::semantic::Symbol::Kind::Field ||
+						            item.kind == uranite::semantic::Symbol::Kind::Function ||
+						            item.kind == uranite::semantic::Symbol::Kind::EnumVariant ) &&
+						          topLevelNames.count( item.label ) == 0;
+					}
+					if( include ) {
 						QueryCompletion completion;
 						completion.label = item.label;
 						completion.detail = item.detail;
@@ -1881,6 +2214,57 @@ namespace uranite::lsp::semantic {
 			catch( const std::bad_alloc& ) {
 				// The compiler exploded on pathological input; degrade to the
 				// syntactic completions already collected.
+			}
+		}
+
+		if( context.kind == cst::CompletionContextKind::CallArgument && this->index != nullptr ) {
+			const std::string callName = currentCallName( this->text, line, col );
+			const IndexedCall* call = this->index->callAt( line, col );
+			if( call == nullptr && callName.empty() == false ) {
+				for( const IndexedCall& candidate : this->index->calls() ) {
+					if( candidate.line != line || candidate.col > col || candidate.name != callName ) continue;
+					if( call == nullptr || candidate.col > call->col ) call = &candidate;
+				}
+			}
+			uranite::semantic::TypeSharedPointer callType = call == nullptr ? nullptr : call->type;
+			if( callType == nullptr && callName.empty() == false ) {
+				for( const IndexedSymbol* definition : this->index->definitionsFor( callName ) ) {
+					if( definition->type != nullptr ) { callType = definition->type; break; }
+				}
+			}
+			if( callType == nullptr && callName.empty() == false && this->result != nullptr ) {
+				const auto typeFound = this->result->moduleTypes.find( callName );
+				if( typeFound != this->result->moduleTypes.end() && typeFound->second != nullptr ) {
+					if( auto classType = std::dynamic_pointer_cast<uranite::semantic::ClassType>( typeFound->second ) ) {
+						if( uranite::semantic::MethodInfo* method = classType->findMethod( callName ) ) callType = method->type;
+					}
+					else if( auto structType = std::dynamic_pointer_cast<uranite::semantic::StructType>( typeFound->second ) ) {
+						if( uranite::semantic::MethodInfo* method = structType->findMethod( callName ) ) callType = method->type;
+					}
+				}
+			}
+			auto function = std::dynamic_pointer_cast<uranite::semantic::FunctionType>( callType );
+			if( function != nullptr ) {
+				const std::set<std::string> supplied = keywordArgumentsBefore( this->text, line, col );
+				std::set<std::string> suggested;
+				auto suggest = [ & ]( const std::string& name, const uranite::semantic::TypeSharedPointer& parameterType ) {
+					if( name.empty() || name == "self" || name == "parent" || supplied.count( name ) || suggested.count( name ) ) return;
+					if( prefixMatch( name ) == false ) return;
+					suggested.insert( name );
+					QueryCompletion completion;
+					completion.label = name + " = ";
+					completion.insertText = name + " = ";
+					completion.insertTextFormat = 1;
+					completion.kind = 6;
+					completion.detail = parameterType == nullptr ? "" : parameterType->toString();
+					completion.sortPriority = 0;
+					completion.valid = true;
+					output.push_back( std::move( completion ) );
+				};
+				const std::size_t parameterCount = std::min( function->parameterNames.size(), function->parameterTypes.size() );
+				for( std::size_t i = 0; i < parameterCount; i++ ) suggest( function->parameterNames[ i ], function->parameterTypes[ i ] );
+				const std::size_t keywordCount = std::min( function->keywordOnlyParamNames.size(), function->keywordOnlyParamTypes.size() );
+				for( std::size_t i = 0; i < keywordCount; i++ ) suggest( function->keywordOnlyParamNames[ i ], function->keywordOnlyParamTypes[ i ] );
 			}
 		}
 
@@ -1980,6 +2364,64 @@ namespace uranite::lsp::semantic {
 			}
 		}
 
+		// General receiver fallback for member positions where the compiler did
+		// not emit type completions (notably incomplete or lightly analyzed code).
+		if( context.kind == cst::CompletionContextKind::MemberAccess && this->index != nullptr ) {
+			const std::string lineText = lineTextAt( this->text, line );
+			const std::size_t cursor = std::min<std::size_t>( col, lineText.size() );
+			const std::size_t dot = lineText.rfind( '.', cursor == 0 ? 0 : cursor - 1 );
+			if( dot != std::string::npos ) {
+				std::size_t start = dot;
+				while( start > 0 && identifierCharacter( lineText[ start - 1 ] ) ) start--;
+				const std::string receiver = lineText.substr( start, dot - start );
+				if( receiver.empty() == false && receiver != "self" && receiver != "parent" ) {
+					const IndexedSymbol* receiverSymbol = this->index->symbolAt( line, start );
+					uranite::semantic::TypeSharedPointer receiverType = receiverSymbol == nullptr ? nullptr : receiverSymbol->type;
+					std::set<std::string> memberSeen;
+					for( const QueryCompletion& item : output ) memberSeen.insert( item.label );
+					auto addFieldsAndMethods = [ & ]( const uranite::semantic::TypeSharedPointer& memberType ) {
+						if( auto classType = std::dynamic_pointer_cast<uranite::semantic::ClassType>( memberType ) ) {
+							for( const auto& field : classType->fields ) {
+								if( field.access != ast::AccessModifier::Public || field.name.empty() || memberSeen.count( field.name ) ) continue;
+								memberSeen.insert( field.name );
+								addCompletion( field.name, 5, field.type ? field.type->toString() : "", field.name, 0 );
+							}
+							for( const auto& method : classType->methods ) {
+								if( method.access != ast::AccessModifier::Public || method.name.empty() || memberSeen.count( method.name ) ) continue;
+								memberSeen.insert( method.name );
+								addCompletion( method.name, 3, method.type ? method.type->toString() : "", method.name, 0 );
+							}
+							return;
+						}
+						if( auto structType = std::dynamic_pointer_cast<uranite::semantic::StructType>( memberType ) ) {
+							for( const auto& field : structType->fields ) {
+								if( field.name.empty() || memberSeen.count( field.name ) ) continue;
+								memberSeen.insert( field.name );
+								addCompletion( field.name, 5, field.type ? field.type->toString() : "", field.name, 0 );
+							}
+							for( const auto& method : structType->methods ) {
+								if( method.name.empty() || memberSeen.count( method.name ) ) continue;
+								memberSeen.insert( method.name );
+								addCompletion( method.name, 3, method.type ? method.type->toString() : "", method.name, 0 );
+							}
+							return;
+						}
+						if( auto enumType = std::dynamic_pointer_cast<uranite::semantic::EnumType>( memberType ) ) {
+							for( const auto& variant : enumType->variants ) {
+								if( variant.name.empty() || memberSeen.count( variant.name ) ) continue;
+								memberSeen.insert( variant.name );
+								addCompletion( variant.name, 20, "enum variant", variant.name, 0 );
+							}
+						}
+					};
+					addFieldsAndMethods( receiverType );
+					if( auto classType = std::dynamic_pointer_cast<uranite::semantic::ClassType>( receiverType ) ) {
+						addFieldsAndMethods( classType->baseClass );
+					}
+				}
+			}
+		}
+
 		// G5: primitive and builtin types are always offered in type positions,
 		// together with every type known from loaded modules (the compiler does
 		// not collect completions inside generic type arguments).
@@ -1991,6 +2433,21 @@ namespace uranite::lsp::semantic {
 					if( entry.first.empty() == false && seenTypes.count( entry.first ) == 0 ) {
 						seenTypes.insert( entry.first );
 						addCompletion( entry.first, 7, "type", entry.first, 2 );
+					}
+				}
+			}
+			if( this->moduleGraph != nullptr ) {
+				for( const auto& origin : sourceImportOrigins( this->text ) ) {
+					const std::size_t dot = origin.second.rfind( '.' );
+					if( dot == std::string::npos ) continue;
+					const std::string moduleName = origin.second.substr( 0, dot );
+					const std::string originalName = origin.second.substr( dot + 1 );
+					for( const auto& info : this->moduleGraph->exportedSymbolInfos( moduleName ) ) {
+						if( info.name != originalName ) continue;
+						if( info.kind != 7 && info.kind != 8 && info.kind != 13 && info.kind != 22 ) continue;
+						if( prefixMatch( origin.first ) == false || seenTypes.count( origin.first ) ) continue;
+						seenTypes.insert( origin.first );
+						addCompletion( origin.first, info.kind, info.detail, origin.first, 2 );
 					}
 				}
 			}
@@ -2086,6 +2543,7 @@ namespace uranite::lsp::semantic {
 		// G15: export blocks complete the file's own top-level symbols.
 		if( context.kind != cst::CompletionContextKind::ImportPath &&
 			context.kind != cst::CompletionContextKind::ImportSymbol &&
+			context.kind != cst::CompletionContextKind::MemberAccess &&
 			context.kind != cst::CompletionContextKind::AsmBlock &&
 			this->index != nullptr && this->uri.empty() == false ) {
 			std::string lineText;
@@ -2156,91 +2614,15 @@ namespace uranite::lsp::semantic {
 
 		// Auto-import unimported exported symbols (AST-backed).
 		if( this->moduleGraph != nullptr &&
-			context.kind != cst::CompletionContextKind::ImportPath &&
-			context.kind != cst::CompletionContextKind::ImportSymbol ) {
-			std::set<std::string> existingLabels;
-			for( const QueryCompletion& item : output ) existingLabels.insert( item.label );
-
-			std::set<std::string> importedSymbols;
-			std::map<std::string, uint32_t> importLineByModule;
-			std::map<std::string, std::string> importTextByModule;
-			if( this->result != nullptr && this->result->program != nullptr ) {
-				for( const ast::nodes::ImportDeclarationSharedPointer& importDecl : this->result->program->imports ) {
-					if( importDecl == nullptr ) continue;
-					std::string moduleName;
-					for( std::size_t i = 0; i < importDecl->path.size(); i++ ) {
-						if( i > 0 ) moduleName += ".";
-						moduleName += importDecl->path[ i ];
-					}
-					if( importDecl->isFromImport ) {
-						for( const ast::nodes::ImportItem& item : importDecl->importItems ) {
-							importedSymbols.insert( item.alias.empty() ? item.name : item.alias );
-						}
-						if( importDecl->source != nullptr && importDecl->source->location != nullptr ) {
-							uint32_t importLine = importDecl->source->location->line > 0 ? importDecl->source->location->line - 1 : 0;
-							importLineByModule[ moduleName ] = importLine;
-							// capture line text
-							uint32_t currentLine = 0;
-							std::size_t lineStart = 0;
-							for( std::size_t i = 0; i <= this->text.size(); i++ ) {
-								if( i == this->text.size() || this->text[ i ] == '\n' ) {
-									if( currentLine == importLine ) { importTextByModule[ moduleName ] = this->text.substr( lineStart, i - lineStart ); break; }
-									currentLine++;
-									lineStart = i + 1;
-								}
-							}
-						}
-					}
-					else {
-						if( importDecl->alias.empty() == false ) importedSymbols.insert( importDecl->alias );
-						else if( importDecl->path.empty() == false ) importedSymbols.insert( importDecl->path.back() );
-					}
-				}
-			}
-
-			// insertion line: after package declaration and leading module doccomments
-			uint32_t insertLine = 0;
-			{
-				std::istringstream s2( this->text );
-				std::string l;
-				uint32_t idx = 0;
-				bool inBlockComment = false;
-				bool seenPackage = false;
-				while( std::getline( s2, l ) ) {
-					std::string t = trim( l );
-					if( inBlockComment ) {
-						if( t.find( "*/" ) != std::string::npos ) inBlockComment = false;
-						idx++;
-						if( seenPackage ) { insertLine = idx; break; }
-						continue;
-					}
-					if( t.rfind( "/*", 0 ) == 0 ) {
-						if( t.find( "*/" ) == std::string::npos ) inBlockComment = true;
-						idx++;
-						if( seenPackage ) { insertLine = idx; break; }
-						continue;
-					}
-					if( t.empty() || t.rfind( "#", 0 ) == 0 || t.rfind( "//", 0 ) == 0 ) {
-						idx++;
-						if( seenPackage ) { insertLine = idx; }
-						continue;
-					}
-					if( t.rfind( "package ", 0 ) == 0 ) {
-						seenPackage = true;
-						insertLine = idx + 1;
-						idx++;
-						continue;
-					}
-					if( seenPackage ) { insertLine = idx; break; }
-					break;
-				}
-				if( seenPackage == false ) insertLine = 0;
-			}
-
+		    context.kind != cst::CompletionContextKind::ImportPath &&
+		    context.kind != cst::CompletionContextKind::ImportSymbol &&
+		    context.kind != cst::CompletionContextKind::MemberAccess ) {
 			for( const auto& entry : this->moduleGraph->allExportedSymbols() ) {
 				const std::string& symbolName = entry.first;
 				const std::string& moduleName = entry.second;
-				if( importedSymbols.count( symbolName ) ) continue;
+				if( prefixMatch( symbolName ) == false ) continue;
+				const auto edit = this->autoImportEdit( moduleName, symbolName );
+				if( edit.has_value() == false ) continue;
 
 				QueryCompletion completion;
 				completion.label = symbolName;
@@ -2255,69 +2637,24 @@ namespace uranite::lsp::semantic {
 				completion.dataModule = moduleName;
 				completion.dataSymbol = symbolName;
 				completion.dataUri = this->uri;
+				completion.additionalTextEdits.push_back( *edit );
 
-				QueryCompletion::TextEdit edit;
-				auto lineIt = importLineByModule.find( moduleName );
-				if( lineIt != importLineByModule.end() ) {
-					std::string lineText = importTextByModule[ moduleName ];
-					// append to existing from module import
-					std::string newLine = lineText;
-					if( newLine.find( symbolName ) == std::string::npos ) {
-						while( newLine.empty() == false && ( newLine.back() == ' ' || newLine.back() == '\t' || newLine.back() == '\r' ) ) newLine.pop_back();
-						// G4: brace-list imports merge before the closing brace.
-						const std::size_t importKeyword = newLine.find( " import " );
-						const std::size_t closeBrace = newLine.rfind( '}' );
-						if( importKeyword != std::string::npos && closeBrace != std::string::npos &&
-						    closeBrace > importKeyword &&
-						    newLine.compare( importKeyword + 8, 1, "{" ) == 0 ) {
-							std::size_t contentEnd = closeBrace;
-							while( contentEnd > importKeyword + 8 &&
-							       ( newLine[ contentEnd - 1 ] == ' ' || newLine[ contentEnd - 1 ] == '\t' ) ) {
-								contentEnd--;
-							}
-							newLine = newLine.substr( 0, contentEnd ) + ", " + symbolName + newLine.substr( closeBrace );
-						}
-						else {
-							newLine += ", " + symbolName;
-						}
-					}
-					edit.startLine = lineIt->second;
-					edit.startCol = 0;
-					edit.endLine = lineIt->second;
-					edit.endCol = static_cast<uint32_t>( lineText.size() );
-					edit.newText = newLine;
-					importTextByModule[ moduleName ] = newLine;
-				}
-				else {
-					edit.startLine = insertLine;
-					edit.startCol = 0;
-					edit.endLine = insertLine;
-					edit.endCol = 0;
-					edit.newText = "from " + moduleName + " import " + symbolName + "\n";
-					// mark module so we don't create duplicate import lines
-					importLineByModule[ moduleName ] = insertLine;
-					importTextByModule[ moduleName ] = "from " + moduleName + " import " + symbolName;
-				}
-				completion.additionalTextEdits.push_back( edit );
-
-				// When the frontend already offered this symbol as a scope item
-				// (module symbols enter scope on partial imports), enrich that
-				// existing item with the auto-import edit instead of duplicating.
 				auto existing = std::find_if( output.begin(), output.end(),
 					[ &symbolName ]( const QueryCompletion& item ) { return item.label == symbolName; } );
 				if( existing != output.end() ) {
-					if( existing->additionalTextEdits.empty() ) {
-						existing->additionalTextEdits.push_back( edit );
-						existing->resolvable = true;
-						existing->dataModule = moduleName;
-						existing->dataSymbol = symbolName;
-						existing->dataUri = this->uri;
-					}
+					if( existing->additionalTextEdits.empty() ) existing->additionalTextEdits.push_back( *edit );
+					existing->resolvable = true;
+					existing->dataModule = moduleName;
+					existing->dataSymbol = symbolName;
+					existing->dataUri = this->uri;
 					continue;
 				}
 				output.push_back( std::move( completion ) );
-				existingLabels.insert( symbolName );
 			}
+		}
+
+		if( context.kind == cst::CompletionContextKind::MemberAccess ) {
+			for( QueryCompletion& item : output ) item.additionalTextEdits.clear();
 		}
 
 		// Analyzer scope collection can emit the same imported symbol more than
