@@ -941,10 +941,30 @@ namespace uranite::lsp::semantic {
 				}
 
 				void walkConstruct( const ConstructExpression& node ) {
-					this->walkOptional( node.type );
-					for( const auto& field : node.fields ) {
-						this->walkOptional( field.second );
+					std::string typeName;
+					if( node.type != nullptr && node.type->kind == Node::Kind::SimpleType ) {
+						typeName = static_cast<const SimpleTypeNode&>( *node.type ).name;
 					}
+					else if( node.type != nullptr && node.type->kind == Node::Kind::GenericType ) {
+						typeName = static_cast<const GenericTypeNode&>( *node.type ).name;
+					}
+					uranite::semantic::TypeSharedPointer constructorType;
+					if( auto classType = std::dynamic_pointer_cast<uranite::semantic::ClassType>( node.semanticType ) ) {
+						if( uranite::semantic::MethodInfo* method = classType->findMethod( typeName ) ) constructorType = method->type;
+					}
+					else if( auto structType = std::dynamic_pointer_cast<uranite::semantic::StructType>( node.semanticType ) ) {
+						if( uranite::semantic::MethodInfo* method = structType->findMethod( typeName ) ) constructorType = method->type;
+					}
+					this->walkOptional( node.type );
+					std::vector<uranite::ast::nodes::ExpressionSharedPointer> arguments;
+					for( const auto& field : node.fields ) arguments.push_back( field.second );
+					this->argumentLines.clear();
+					this->argumentCols.clear();
+					this->recordArguments( arguments );
+					for( const auto& field : node.fields ) this->walkOptional( field.second );
+					if( typeName.empty() == false && constructorType != nullptr ) this->collectCall( node, typeName, nullptr, constructorType );
+					this->argumentLines.clear();
+					this->argumentCols.clear();
 				}
 
 				void walkIdentifier( const IdentifierExpression& node ) {
