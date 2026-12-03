@@ -68,4 +68,12 @@ namespace uranite::lsp::workspace {
 		return it->second.get();
 	}
 
+	std::vector<std::string> DocumentStore::openUris() const {
+		std::vector<std::string> uris;
+		for( const auto& entry : this->entries ) {
+			if( entry.second != nullptr ) uris.push_back( entry.second->clientUri );
+		}
+		return uris;
+	}
+
 } // namespace uranite::lsp::workspace
