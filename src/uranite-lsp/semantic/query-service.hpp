@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,6 +97,7 @@ namespace uranite::lsp::semantic {
 			QueryLocation definition( uint32_t line, uint32_t col ) const;
 			std::vector<QueryLocation> references( uint32_t line, uint32_t col, bool includeDeclaration ) const;
 			std::vector<QueryCompletion> completion( uint32_t line, uint32_t col ) const;
+			std::optional<QueryCompletion::TextEdit> autoImportEdit( const std::string& modulePath, const std::string& symbolName ) const;
 			QuerySignature signatureHelp( uint32_t line, uint32_t col ) const;
 			QueryLocation prepareRename( uint32_t line, uint32_t col ) const;
 			std::vector<QueryLocation> rename( uint32_t line, uint32_t col ) const;
