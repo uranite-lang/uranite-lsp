@@ -1,0 +1,5 @@
+package testing
+
+public function main() -> I32:
+	Memory<Memory<I64>> nested = new Memory<Memory<I64>>( 2 )
+	return 0

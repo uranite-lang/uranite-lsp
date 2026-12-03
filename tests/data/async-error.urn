@@ -1,0 +1,9 @@
+package testing
+
+from uranite.async.errors import AsyncRuntimeError
+
+public function fail() -> Void:
+	raise new AsyncRuntimeError( "boom", 0, None )
+
+public function main() -> I32:
+	return 0

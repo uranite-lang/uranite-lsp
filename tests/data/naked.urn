@@ -1,0 +1,7 @@
+package testing
+
+public naked function swap( I64 a, I64 b ) -> Void:
+	pass
+
+public function main() -> I32:
+	return 0
