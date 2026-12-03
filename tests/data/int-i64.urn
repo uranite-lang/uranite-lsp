@@ -1,0 +1,7 @@
+package testing
+
+public function main() -> I32:
+	Int a = 1
+	I64 b = a
+	Int c = b
+	return 0
