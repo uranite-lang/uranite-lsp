@@ -18,6 +18,7 @@
 //
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <fstream>
@@ -43,6 +44,32 @@ namespace uranite::lsp::semantic {
 			if( first == std::string::npos ) return "";
 			const std::size_t last = value.find_last_not_of( " \t\r\n" );
 			return value.substr( first, last - first + 1 );
+		}
+
+		bool topLevelDefinition( TSNode root, const cst::CstSymbol& symbol ) {
+			if( ts_node_is_null( root ) ) return false;
+			TSNode node = ts_node_descendant_for_byte_range( root, symbol.startByte, symbol.startByte );
+			TSNode declaration = TSNode{};
+			for( int depth = 0; depth < 32 && ts_node_is_null( node ) == false; depth++ ) {
+				const char* type = ts_node_type( node );
+				if( std::strstr( type, "declaration" ) != nullptr || std::strcmp( type, "enum_variant" ) == 0 ) {
+					declaration = node;
+					break;
+				}
+				node = ts_node_parent( node );
+			}
+			if( ts_node_is_null( declaration ) ) return false;
+			node = ts_node_parent( declaration );
+			for( int depth = 0; depth < 32 && ts_node_is_null( node ) == false; depth++ ) {
+				const char* type = ts_node_type( node );
+				if( std::strcmp( type, "class_declaration" ) == 0 ||
+				    std::strcmp( type, "struct_declaration" ) == 0 ||
+				    std::strcmp( type, "interface_declaration" ) == 0 ||
+				    std::strcmp( type, "trait_declaration" ) == 0 ||
+				    std::strcmp( type, "enum_declaration" ) == 0 ) return false;
+				node = ts_node_parent( node );
+			}
+			return true;
 		}
 
 		/**
@@ -331,6 +358,8 @@ namespace uranite::lsp::semantic {
 	void ModuleGraph::refresh() {
 		this->discoverProjectRoot();
 		this->loadManifestAndLockfile();
+		std::lock_guard<std::mutex> lock( exportInfoCacheMutex );
+		exportInfoCache.clear();
 	}
 
 	std::string ModuleGraph::resolveStdlibRoot() const {
@@ -646,6 +675,7 @@ namespace uranite::lsp::semantic {
 			// Try to resolve each name in sibling files for kind/detail/doc.
 			std::filesystem::path modDir = std::filesystem::path( filePath ).parent_path();
 			std::map<std::string, ExportInfo> infoByName;
+			std::unordered_set<std::string> memberOnlyNames;
 			std::error_code error;
 			for( auto it = std::filesystem::directory_iterator( modDir, error ); it != std::filesystem::directory_iterator(); it.increment( error ) ) {
 				if( error ) break;
@@ -662,6 +692,10 @@ namespace uranite::lsp::semantic {
 				auto symbols = provider.provide( ssrc, session.rootNode(), queries );
 				for( const auto& symbol : symbols ) {
 					if( symbol.role != cst::SymbolRole::Definition ) continue;
+					if( topLevelDefinition( session.rootNode(), symbol ) == false ) {
+						memberOnlyNames.insert( symbol.name );
+						continue;
+					}
 					// Class fields and locals parse as variable declarations; they
 					// are never importable module symbols.
 					if( symbol.capture == "definition.variable" ) continue;
@@ -685,7 +719,7 @@ namespace uranite::lsp::semantic {
 			for( const std::string& name : names ) {
 				auto it = infoByName.find( name );
 				if( it != infoByName.end() ) { result.push_back( it->second ); }
-				else {
+				else if( memberOnlyNames.count( name ) == 0 ) {
 					ExportInfo info;
 					info.name = name;
 					info.module = moduleDottedPath;
@@ -705,6 +739,7 @@ namespace uranite::lsp::semantic {
 		auto symbols = provider.provide( source, session.rootNode(), queries );
 		for( const auto& symbol : symbols ) {
 			if( symbol.role != cst::SymbolRole::Definition ) continue;
+			if( topLevelDefinition( session.rootNode(), symbol ) == false ) continue;
 			// Class fields and locals parse as variable declarations; they are
 			// never importable module symbols.
 			if( symbol.capture == "definition.variable" ) continue;
