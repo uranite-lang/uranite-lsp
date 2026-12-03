@@ -18,6 +18,7 @@
 //
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
@@ -51,14 +52,6 @@ namespace uranite::lsp::server {
 	namespace {
 
 		using semantic::QueryLocation;
-
-		static std::string trim( const std::string& value ) {
-			std::size_t start = 0;
-			while( start < value.size() && ( value[ start ] == ' ' || value[ start ] == '\t' || value[ start ] == '\r' || value[ start ] == '\n' ) ) start++;
-			std::size_t end = value.size();
-			while( end > start && ( value[ end - 1 ] == ' ' || value[ end - 1 ] == '\t' || value[ end - 1 ] == '\r' || value[ end - 1 ] == '\n' ) ) end--;
-			return value.substr( start, end - start );
-		}
 
 		text::PositionEncoding toEncoding( const std::string& encoding ) {
 			if( encoding == "utf-8" ) return text::PositionEncoding::Utf8;
@@ -170,6 +163,36 @@ namespace uranite::lsp::server {
 
 	} // namespace
 
+	static bool identifierCharacter( char ch ) {
+		return std::isalnum( static_cast<unsigned char>( ch ) ) != 0 || ch == '_';
+	}
+
+	static std::pair<uint32_t, uint32_t> identifierRangeAt( const std::string& text, uint32_t line, uint32_t col ) {
+		const std::string lineText = lineAtText( text, line );
+		const std::size_t cursor = std::min<std::size_t>( col, lineText.size() );
+		std::size_t start = cursor;
+		std::size_t end = cursor;
+		while( start > 0 && identifierCharacter( lineText[ start - 1 ] ) ) start--;
+		while( end < lineText.size() && identifierCharacter( lineText[ end ] ) ) end++;
+		return { static_cast<uint32_t>( start ), static_cast<uint32_t>( end ) };
+	}
+
+	static llvm::json::Object completionEditObject( const semantic::QueryCompletion::TextEdit& edit,
+	                                                 text::PositionEncoding encoding, const std::string& text ) {
+		const std::string startLineText = lineAtText( text, edit.startLine );
+		const std::string endLineText = edit.endLine == edit.startLine ? startLineText : lineAtText( text, edit.endLine );
+		return llvm::json::Object{
+			{ "range", llvm::json::Object{
+				{ "start", llvm::json::Object{
+					{ "line", edit.startLine },
+					{ "character", text::toLspCharacter( startLineText, edit.startCol, encoding ) } } },
+				{ "end", llvm::json::Object{
+					{ "line", edit.endLine },
+					{ "character", text::toLspCharacter( endLineText, edit.endCol, encoding ) } } } } },
+			{ "newText", edit.newText }
+		};
+	}
+
 	static std::string requestUri( const llvm::json::Value& params ) {
 		const llvm::json::Object* object = params.getAsObject();
 		if( object == nullptr ) return "";
@@ -264,6 +287,14 @@ namespace uranite::lsp::server {
 		this->scheduler.schedule( uri, [ this, uri, text ]( uint64_t generation ) {
 			this->analyzeAndPublish( uri, text, generation );
 		} );
+	}
+
+	void Server::invalidateAndReanalyzeOpenDocuments() {
+		{
+			std::lock_guard<std::mutex> lock( this->resultsMutex );
+			this->analysisResults.clear();
+		}
+		for( const std::string& uri : this->documents.openUris() ) this->runAnalysis( uri );
 	}
 
 	void Server::analyzeAndPublish( const std::string& uri, const std::string& text, uint64_t generation ) {
@@ -458,6 +489,34 @@ namespace uranite::lsp::server {
 		}
 
 		if( msg.method == "initialized" ) return;
+
+		if( msg.method == "workspace/didChangeWatchedFiles" ) {
+			const llvm::json::Object* params = msg.params.getAsObject();
+			const llvm::json::Array* changes = params == nullptr ? nullptr : params->getArray( "changes" );
+			bool relevant = false;
+			if( changes != nullptr ) {
+				for( const llvm::json::Value& value : *changes ) {
+					const llvm::json::Object* change = value.getAsObject();
+					if( change == nullptr ) continue;
+					const auto uriValue = change->getString( "uri" );
+					const auto typeValue = change->getInteger( "type" );
+					if( uriValue.has_value() == false || typeValue.has_value() == false ) continue;
+					if( *typeValue < 1 || *typeValue > 3 || uriValue->str().rfind( "file://", 0 ) != 0 ) continue;
+					const std::filesystem::path path( text::uriToPath( uriValue->str() ) );
+					const std::string filename = path.filename().string();
+					if( path.extension() == ".urn" || filename == "uranite.yaml" || filename == "uranite.lock" ) {
+						relevant = true;
+						break;
+					}
+				}
+			}
+			if( relevant ) {
+				this->flushAnalysis();
+				this->moduleGraph->refresh();
+				this->invalidateAndReanalyzeOpenDocuments();
+			}
+			return;
+		}
 
 		if( msg.method == "shutdown" ) {
 			this->shutdownRequested = true;
@@ -683,24 +742,17 @@ namespace uranite::lsp::server {
 					symbol = data->getString( "symbol" ).value_or( "" ).str();
 					uri = data->getString( "uri" ).value_or( "" ).str();
 				}
-				if( symbol.empty() ) {
-					if( const auto label = item->getString( "label" ) ) symbol = label->str();
-				}
-				if( module.empty() ) {
-					if( const auto detail = item->getString( "detail" ) ) module = detail->str();
-				}
-
 				if( module.empty() == false && symbol.empty() == false && this->moduleGraph != nullptr ) {
 					std::shared_ptr<semantic::QueryService> service;
 					if( uri.empty() == false ) service = this->queryServiceFor( uri );
+					std::string documentText;
+					if( uri.empty() == false ) {
+						const workspace::DocumentEntry* entry = this->documents.get( uri );
+						if( entry != nullptr ) documentText = entry->document.text();
+					}
 					if( service == nullptr ) {
-						std::string text;
-						if( uri.empty() == false ) {
-							const workspace::DocumentEntry* entry = this->documents.get( uri );
-							if( entry != nullptr ) text = entry->document.text();
-						}
 						service = std::make_shared<semantic::QueryService>( nullptr, nullptr, this->overlayStore,
-							this->modulesPath, uri, text, this->moduleGraph );
+							this->modulesPath, uri, documentText, this->moduleGraph );
 					}
 					const std::string canonicalDocumentation = service->entityHoverDocumentation( module, symbol );
 					if( canonicalDocumentation.empty() == false ) ( *item )[ "documentation" ] = canonicalDocumentation;
@@ -718,92 +770,13 @@ namespace uranite::lsp::server {
 						if( info.detail.empty() == false ) ( *item )[ "detail" ] = info.detail;
 						break;
 					}
-				}
 
-				if( module.empty() == false && symbol.empty() == false ) {
-					bool hasEdits = item->getArray( "additionalTextEdits" ) != nullptr;
-					if( hasEdits == false ) {
-						std::string text;
-						if( uri.empty() == false ) {
-							const workspace::DocumentEntry* entry = this->documents.get( uri );
-							if( entry != nullptr ) text = entry->document.text();
-						}
-						if( text.empty() == false ) {
-							// AST-backed check: if symbol already imported, skip.
-							bool alreadyImported = false;
-							bool moduleImported = false;
-							uint32_t moduleImportLine = 0;
-							std::string moduleImportText;
-							{
-								std::shared_ptr<semantic::QueryService> service = this->queryServiceFor( uri );
-								(void) service;
-							}
-							std::istringstream stream( text );
-							std::string line;
-							uint32_t idx = 0;
-							while( std::getline( stream, line ) ) {
-								std::string t = trim( line );
-								if( t.rfind( "from ", 0 ) == 0 ) {
-									std::size_t importPos = t.find( " import" );
-									if( importPos != std::string::npos ) {
-										std::string mod = trim( t.substr( 5, importPos - 5 ) );
-										std::string syms = t.substr( importPos + 7 );
-										if( syms.find( symbol ) != std::string::npos ) alreadyImported = true;
-										if( mod == module ) { moduleImported = true; moduleImportLine = idx; moduleImportText = line; }
-									}
-								}
-								idx++;
-							}
-							if( alreadyImported == false ) {
-								llvm::json::Array edits;
-								if( moduleImported ) {
-									std::string newLine = moduleImportText;
-									while( newLine.empty() == false && ( newLine.back() == '\r' || newLine.back() == ' ' || newLine.back() == '\t' ) ) newLine.pop_back();
-									if( newLine.find( symbol ) == std::string::npos ) {
-										// G4: brace-list imports merge before the closing brace.
-										const std::size_t importKeyword = newLine.find( " import " );
-										const std::size_t closeBrace = newLine.rfind( '}' );
-										if( importKeyword != std::string::npos && closeBrace != std::string::npos &&
-										    closeBrace > importKeyword &&
-										    newLine.compare( importKeyword + 8, 1, "{" ) == 0 ) {
-											newLine = newLine.substr( 0, closeBrace ) + ", " + symbol + newLine.substr( closeBrace );
-										}
-										else {
-											newLine += ", " + symbol;
-										}
-									}
-									edits.push_back( llvm::json::Object{
-										{ "range", llvm::json::Object{
-											{ "start", llvm::json::Object{ { "line", moduleImportLine }, { "character", 0 } } },
-											{ "end", llvm::json::Object{ { "line", moduleImportLine }, { "character", static_cast<uint32_t>( moduleImportText.size() ) } } } } },
-										{ "newText", newLine } } );
-								}
-								else {
-									// insert after package and leading doccomments
-									uint32_t insertLine = 0;
-									std::istringstream s2( text );
-									std::string l;
-									uint32_t li = 0;
-									bool inBlock = false;
-									bool seenPackage = false;
-									while( std::getline( s2, l ) ) {
-										std::string t = trim( l );
-										if( inBlock ) { if( t.find( "*/" ) != std::string::npos ) inBlock = false; li++; if( seenPackage ) { insertLine = li; break; } continue; }
-										if( t.rfind( "/*", 0 ) == 0 ) { if( t.find( "*/" ) == std::string::npos ) inBlock = true; li++; if( seenPackage ) { insertLine = li; break; } continue; }
-										if( t.empty() || t.rfind( "#", 0 ) == 0 || t.rfind( "//", 0 ) == 0 ) { li++; if( seenPackage ) insertLine = li; continue; }
-										if( t.rfind( "package ", 0 ) == 0 ) { seenPackage = true; insertLine = li + 1; li++; continue; }
-										if( seenPackage ) { insertLine = li; break; }
-										break;
-									}
-									(void) seenPackage;
-									edits.push_back( llvm::json::Object{
-										{ "range", llvm::json::Object{
-											{ "start", llvm::json::Object{ { "line", insertLine }, { "character", 0 } } },
-											{ "end", llvm::json::Object{ { "line", insertLine }, { "character", 0 } } } } },
-										{ "newText", "from " + module + " import " + symbol + "\n" } } );
-								}
-								if( edits.empty() == false ) ( *item )[ "additionalTextEdits" ] = std::move( edits );
-							}
+					if( item->get( "additionalTextEdits" ) == nullptr && documentText.empty() == false ) {
+						const auto edit = service->autoImportEdit( module, symbol );
+						if( edit.has_value() ) {
+							llvm::json::Array edits;
+							edits.push_back( completionEditObject( *edit, toEncoding( this->positionEncoding ), documentText ) );
+							( *item )[ "additionalTextEdits" ] = std::move( edits );
 						}
 					}
 				}
@@ -832,6 +805,12 @@ namespace uranite::lsp::server {
 					}
 				}
 				if( service != nullptr ) {
+					const std::string documentText = documentTextFor( this->documents, text::uriToPath( uri ) );
+					const text::PositionEncoding encoding = toEncoding( this->positionEncoding );
+					const auto identifierRange = identifierRangeAt( documentText, line, col );
+					const std::string startLineText = lineAtText( documentText, line );
+					const uint32_t startCharacter = text::toLspCharacter( startLineText, identifierRange.first, encoding );
+					const uint32_t endCharacter = text::toLspCharacter( startLineText, identifierRange.second, encoding );
 					for( const semantic::QueryCompletion& item : service->completion( line, col ) ) {
 						if( item.valid == false ) continue;
 						llvm::json::Object object;
@@ -839,8 +818,13 @@ namespace uranite::lsp::server {
 						object[ "kind" ] = item.kind;
 						object[ "detail" ] = item.detail;
 						if( item.documentation.empty() == false ) object[ "documentation" ] = item.documentation;
-						object[ "insertText" ] = item.insertText;
-						object[ "insertTextFormat" ] = item.insertTextFormat;
+						object[ "insertText" ] = item.label;
+						object[ "insertTextFormat" ] = 1;
+						object[ "textEdit" ] = llvm::json::Object{
+							{ "range", llvm::json::Object{
+								{ "start", llvm::json::Object{ { "line", line }, { "character", startCharacter } } },
+								{ "end", llvm::json::Object{ { "line", line }, { "character", endCharacter } } } } },
+							{ "newText", item.label } };
 						object[ "sortText" ] = fmt::format( "{:04d}", item.sortPriority );
 						if( item.resolvable ) {
 							object[ "data" ] = llvm::json::Object{
@@ -852,11 +836,7 @@ namespace uranite::lsp::server {
 						if( item.additionalTextEdits.empty() == false ) {
 							llvm::json::Array edits;
 							for( const semantic::QueryCompletion::TextEdit& edit : item.additionalTextEdits ) {
-								edits.push_back( llvm::json::Object{
-									{ "range", llvm::json::Object{
-										{ "start", llvm::json::Object{ { "line", edit.startLine }, { "character", edit.startCol } } },
-										{ "end", llvm::json::Object{ { "line", edit.endLine }, { "character", edit.endCol } } } } },
-									{ "newText", edit.newText } } );
+								edits.push_back( completionEditObject( edit, encoding, documentText ) );
 							}
 							object[ "additionalTextEdits" ] = std::move( edits );
 						}
