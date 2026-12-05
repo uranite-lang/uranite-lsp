@@ -67,12 +67,35 @@ namespace uranite::lsp::semantic {
 		if( canonicalError || pathname.empty() ) pathname = rawPath;
 		result.canonicalPath = pathname;
 
+		// Split diagnostics by ownership: errors in imported stdlib/project
+		// files must not fail (or pollute) the document being analyzed.  The
+		// server still publishes the imported ones against their own files.
+		auto splitDiagnostics = [ & ]() {
+			result.diagnostics = diagnostic::Engine( 100, 100 );
+			result.importedDiagnostics = diagnostic::Engine( 100, 100 );
+			result.diagnostics.setConsolPrintable( false );
+			result.importedDiagnostics.setConsolPrintable( false );
+			for( const auto& item : engine.diagnostics() ) {
+				bool imported = false;
+				if( item.source != nullptr && item.source->filename.empty() == false &&
+					item.source->filename != "<unknown>" ) {
+					std::error_code error;
+					std::string canonical = std::filesystem::weakly_canonical( item.source->filename, error ).string();
+					if( error || canonical.empty() ) canonical = item.source->filename;
+					imported = canonical != pathname;
+				}
+				diagnostic::Engine& target = imported ? result.importedDiagnostics : result.diagnostics;
+				target.emit( item.level, item.source, item.messages, item.hinting );
+			}
+			result.success = result.diagnostics.hasErrors() == false;
+		};
+
 		// Lexer
 		lexer::Lexer lexer( source, pathname, engine );
 		std::vector<token::Token> tokens = lexer.tokenize();
 		engine.setSourceLines( lexer.sourceLines() );
 		if( engine.hasErrors() ) {
-			result.diagnostics = engine;
+			splitDiagnostics();
 			return result;
 		}
 
@@ -80,7 +103,7 @@ namespace uranite::lsp::semantic {
 		parser::Parser parser( tokens, engine );
 		ast::nodes::ProgramSharedPointer programRoot = parser.parse();
 		if( engine.hasErrors() ) {
-			result.diagnostics = engine;
+			splitDiagnostics();
 			return result;
 		}
 
@@ -174,7 +197,7 @@ namespace uranite::lsp::semantic {
 		}
 
 		if( analyzer->analyze( *programRoot ) == false ) {
-			result.diagnostics = engine;
+			splitDiagnostics();
 			result.program = programRoot;
 			result.analyzer = analyzer;
 			if( completion.enabled ) {
@@ -195,7 +218,7 @@ namespace uranite::lsp::semantic {
 		uranite::semantic::BorrowChecker borrowChecker( engine );
 		borrowChecker.check( *programRoot );
 		if( engine.hasErrors() ) {
-			result.diagnostics = engine;
+			splitDiagnostics();
 			result.program = programRoot;
 			result.analyzer = analyzer;
 			buildIndex();
@@ -218,8 +241,7 @@ namespace uranite::lsp::semantic {
 
 		result.program = programRoot;
 		result.analyzer = analyzer;
-		result.diagnostics = engine;
-		result.success = !engine.hasErrors();
+		splitDiagnostics();
 		buildIndex();
 		return result;
 	}
