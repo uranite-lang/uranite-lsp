@@ -22,14 +22,18 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tree_sitter/api.h>
 #include <vector>
 
 #include "uranite/diagnostic/diagnostic.hpp"
+#include "uranite/lookup/source.hpp"
 
 #include "uranite-lsp/cst/fold-provider.hpp"
 #include "uranite-lsp/cst/highlight-provider.hpp"
@@ -74,6 +78,74 @@ namespace uranite::lsp::server {
 		std::string toDocumentUri( const std::string& path ) {
 			if( path.compare( 0, 7, "file://" ) == 0 ) return path;
 			return text::pathToUri( path );
+		}
+
+		std::string canonicalUriForPath( const std::string& pathOrUri ) {
+			const std::string path = text::uriToPath( pathOrUri );
+			if( path.empty() ) return "";
+			return text::pathToUri( text::canonicalizePath( path ) );
+		}
+
+		std::string diagnosticSourceUri( const lookup::SourceSharedPointer& source ) {
+			if( source == nullptr ) return "";
+			std::filesystem::path path;
+			const bool hasFilename = source->filename.empty() == false && source->filename != "<unknown>";
+			if( hasFilename ) {
+				if( source->filename.compare( 0, 7, "file://" ) == 0 ) {
+					path = text::uriToPath( source->filename );
+				}
+				else {
+					path = source->filename;
+					if( path.is_absolute() == false && source->pathname.empty() == false &&
+						source->pathname != "<unknown>" ) {
+						if( source->pathname.compare( 0, 7, "file://" ) == 0 ) {
+							path = std::filesystem::path( text::uriToPath( source->pathname ) ) / path;
+						}
+						else {
+							path = std::filesystem::path( source->pathname ) / path;
+						}
+					}
+				}
+			}
+			else if( source->pathname.empty() == false && source->pathname != "<unknown>" ) {
+				if( source->pathname.compare( 0, 7, "file://" ) == 0 ) {
+					path = text::uriToPath( source->pathname );
+				}
+				else {
+					path = source->pathname;
+				}
+			}
+			if( path.empty() || path.is_absolute() == false ) return "";
+			return canonicalUriForPath( path.string() );
+		}
+
+		std::string sourceTextForUri( const std::string& uri, const std::shared_ptr<semantic::OverlayStore>& overlays ) {
+			if( uri.empty() ) return "";
+			const std::string path = text::uriToPath( uri );
+			if( overlays != nullptr ) {
+				const auto overlay = overlays->get( path );
+				if( overlay.has_value() ) return *overlay;
+			}
+			const std::string canonical = text::canonicalizePath( path );
+			if( canonical != path && overlays != nullptr ) {
+				const auto overlay = overlays->get( canonical );
+				if( overlay.has_value() ) return *overlay;
+			}
+			std::ifstream stream( path );
+			if( stream.is_open() ) {
+				std::ostringstream contents;
+				contents << stream.rdbuf();
+				return contents.str();
+			}
+			if( canonical != path ) {
+				std::ifstream canonicalStream( canonical );
+				if( canonicalStream.is_open() ) {
+					std::ostringstream contents;
+					contents << canonicalStream.rdbuf();
+					return contents.str();
+				}
+			}
+			return "";
 		}
 
 		std::string documentTextFor( const workspace::DocumentStore& documents, const std::string& uriOrPath ) {
@@ -304,12 +376,9 @@ namespace uranite::lsp::server {
 		// The compiler parser is not hardened against unbalanced delimiters;
 		// mid-typing buffers must never reach Frontend::analyze.
 		if( text::looksParseable( text ) == false ) {
-			llvm::json::Array diagnostics;
-			llvm::json::Object params;
-			params[ "uri" ] = uri;
-			params[ "diagnostics" ] = std::move( diagnostics );
-			jsonrpc::writeNotification( this->output, "textDocument/publishDiagnostics",
-				llvm::json::Value( std::move( params ) ) );
+			std::map<std::string, llvm::json::Array> diagnosticsByUri;
+			diagnosticsByUri[ uri ] = llvm::json::Array();
+			this->publishDiagnostics( uri, std::move( diagnosticsByUri ) );
 			return;
 		}
 
@@ -339,34 +408,100 @@ namespace uranite::lsp::server {
 		}
 
 
-		llvm::json::Array diagnostics;
-		for( const auto& item : current->diagnostics.diagnostics() ) {
-			llvm::json::Object diagnostic;
-			int severity = 1;
-			if( item.level == diagnostic::Level::Warning ) severity = 2;
-			else if( item.level == diagnostic::Level::Note ) severity = 3;
-			diagnostic[ "severity" ] = severity;
-			std::string message = item.messages;
-			if( item.hinting.empty() == false ) message += " (" + item.hinting + ")";
-			diagnostic[ "message" ] = message;
+		const std::string currentCanonicalUri = canonicalUriForPath( uri );
+		std::map<std::string, llvm::json::Array> diagnosticsByUri;
+		auto addDiagnostics = [ & ]( const auto& items ) {
+			for( const auto& item : items ) {
+				const std::string sourceUri = diagnosticSourceUri( item.source );
+				const bool isCurrentSource = sourceUri.empty() || sourceUri == uri || sourceUri == currentCanonicalUri;
+				const std::string targetUri = isCurrentSource ? uri : sourceUri;
+				const std::string sourceText = isCurrentSource ? text : sourceTextForUri( targetUri, this->overlayStore );
 
-			int startLine = 0;
-			int startCol = 0;
-			int endLine = 0;
-			int endCol = 0;
-			protocol::sourceToLspRange( item.source, startLine, startCol, endLine, endCol, toEncoding( this->positionEncoding ), text );
-			diagnostic[ "range" ] = llvm::json::Object{
-				{ "start", llvm::json::Object{ { "line", startLine }, { "character", startCol } } },
-				{ "end", llvm::json::Object{ { "line", endLine }, { "character", endCol } } },
-			};
-			diagnostics.push_back( std::move( diagnostic ) );
+				llvm::json::Object diagnostic;
+				int severity = 1;
+				if( item.level == diagnostic::Level::Warning ) severity = 2;
+				else if( item.level == diagnostic::Level::Note ) severity = 3;
+				diagnostic[ "severity" ] = severity;
+				std::string message = item.messages;
+				if( item.hinting.empty() == false ) message += " (" + item.hinting + ")";
+				diagnostic[ "message" ] = message;
+
+				int startLine = 0;
+				int startCol = 0;
+				int endLine = 0;
+				int endCol = 0;
+				protocol::sourceToLspRange( item.source, startLine, startCol, endLine, endCol,
+					toEncoding( this->positionEncoding ), sourceText );
+				diagnostic[ "range" ] = llvm::json::Object{
+					{ "start", llvm::json::Object{ { "line", startLine }, { "character", startCol } } },
+					{ "end", llvm::json::Object{ { "line", endLine }, { "character", endCol } } },
+				};
+				diagnosticsByUri[ targetUri ].push_back( std::move( diagnostic ) );
+			}
+		};
+		addDiagnostics( current->diagnostics.diagnostics() );
+		addDiagnostics( current->importedDiagnostics.diagnostics() );
+
+		// Always publish (even empty) for the analyzed document so a document
+		// that has just become clean has its stale diagnostics cleared.
+		if( diagnosticsByUri.find( uri ) == diagnosticsByUri.end() ) diagnosticsByUri[ uri ] = llvm::json::Array();
+		this->publishDiagnostics( uri, std::move( diagnosticsByUri ) );
+	}
+
+	void Server::publishDiagnostics( const std::string& documentUri,
+	                                 std::map<std::string, llvm::json::Array> diagnosticsByUri ) {
+		// Diagnostics are keyed by their source file, but the set of sources a
+		// document reports belongs to that document alone.  Track ownership per
+		// document so re-analyzing one file never clears another open file's
+		// diagnostics (imports can be shared between documents).
+		std::set<std::string> previousGlobal;
+		for( const auto& entry : this->publishedDiagnosticUris ) {
+			previousGlobal.insert( entry.second.begin(), entry.second.end() );
 		}
 
-		llvm::json::Object params;
-		params[ "uri" ] = uri;
-		params[ "diagnostics" ] = std::move( diagnostics );
-		jsonrpc::writeNotification( this->output, "textDocument/publishDiagnostics",
-			llvm::json::Value( std::move( params ) ) );
+		std::set<std::string> publishedUris;
+		for( auto& entry : diagnosticsByUri ) {
+			llvm::json::Object params;
+			params[ "uri" ] = entry.first;
+			params[ "diagnostics" ] = std::move( entry.second );
+			jsonrpc::writeNotification( this->output, "textDocument/publishDiagnostics",
+				llvm::json::Value( std::move( params ) ) );
+			publishedUris.insert( entry.first );
+		}
+		this->publishedDiagnosticUris[ documentUri ] = publishedUris;
+
+		std::set<std::string> currentGlobal;
+		for( const auto& entry : this->publishedDiagnosticUris ) {
+			currentGlobal.insert( entry.second.begin(), entry.second.end() );
+		}
+		for( const std::string& staleUri : previousGlobal ) {
+			if( currentGlobal.find( staleUri ) != currentGlobal.end() ) continue;
+			llvm::json::Object params;
+			params[ "uri" ] = staleUri;
+			params[ "diagnostics" ] = llvm::json::Array();
+			jsonrpc::writeNotification( this->output, "textDocument/publishDiagnostics",
+				llvm::json::Value( std::move( params ) ) );
+		}
+	}
+
+	void Server::forgetDiagnostics( const std::string& documentUri ) {
+		std::set<std::string> previousGlobal;
+		for( const auto& entry : this->publishedDiagnosticUris ) {
+			previousGlobal.insert( entry.second.begin(), entry.second.end() );
+		}
+		this->publishedDiagnosticUris.erase( documentUri );
+		std::set<std::string> currentGlobal;
+		for( const auto& entry : this->publishedDiagnosticUris ) {
+			currentGlobal.insert( entry.second.begin(), entry.second.end() );
+		}
+		for( const std::string& staleUri : previousGlobal ) {
+			if( currentGlobal.find( staleUri ) != currentGlobal.end() ) continue;
+			llvm::json::Object params;
+			params[ "uri" ] = staleUri;
+			params[ "diagnostics" ] = llvm::json::Array();
+			jsonrpc::writeNotification( this->output, "textDocument/publishDiagnostics",
+				llvm::json::Value( std::move( params ) ) );
+		}
 	}
 
 	void Server::handle( const jsonrpc::Message& msg ) {
@@ -622,6 +757,7 @@ namespace uranite::lsp::server {
 						std::lock_guard<std::mutex> lock( this->resultsMutex );
 						this->analysisResults.erase( uri );
 					}
+					this->forgetDiagnostics( uri );
 				}
 			}
 			return;
