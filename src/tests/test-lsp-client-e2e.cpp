@@ -464,7 +464,7 @@ namespace {
 					const llvm::json::Object* params = object->getObject( "params" );
 					if( params == nullptr ) continue;
 					const auto uriValue = params->getString( "uri" );
-					if( uriValue.has_value() == false || uriValue->str() != uri ) continue;
+					if( uriValue.has_value() == false ) continue;
 					const llvm::json::Array* diags = params->getArray( "diagnostics" );
 					std::vector<DiagnosticView> views;
 					if( diags != nullptr ) {
@@ -484,7 +484,10 @@ namespace {
 							views.push_back( std::move( view ) );
 						}
 					}
-					this->lastDiagnostics[ uri ] = views;
+					// Cache every drained publish so a later lookup for a
+					// different URI still sees diagnostics that arrived while
+					// querying another document.
+					this->lastDiagnostics[ uriValue->str() ] = std::move( views );
 				}
 				auto it = this->lastDiagnostics.find( uri );
 				if( it == this->lastDiagnostics.end() ) return {};
@@ -4127,6 +4130,68 @@ TEST_F( LspClientE2e, ModifiersInsideClassBody ) {
 		EXPECT_TRUE( braceValidDiags.empty() ) << "valid brace imports produced " << braceValidDiags.size() << " diagnostics";
 	}
 
+	TEST_F( LspClientE2e, DiagnosticsUseDiagnosticSourceUri ) {
+		std::unique_ptr<LspTestClient> client = this->vscode();
+		const std::string modulePath = this->workspace.path( "src/mypkg/badimport.urn" );
+		const std::string moduleUri = "file://" + modulePath;
+		const std::string mainUri = this->workspace.uri( "src/mypkg/badimport-main.urn" );
+		const std::string brokenModule =
+			"package mypkg.badimport\n"
+			"\n"
+			"from uranite.nonexistent import Missing\n"
+			"\n"
+			"public function fresh() -> I32:\n"
+			"\treturn 1\n";
+		const std::string fixedModule =
+			"package mypkg.badimport\n"
+			"\n"
+			"public function fresh() -> I32:\n"
+			"\treturn 1\n";
+		const std::string mainSource =
+			"package mypkg\n"
+			"\n"
+			"from mypkg.badimport import fresh\n"
+			"\n"
+			"public function main() -> I32:\n"
+			"\treturn fresh()\n";
+
+		{
+			std::ofstream file( modulePath );
+			ASSERT_TRUE( file.is_open() );
+			file << brokenModule;
+		}
+		client->open( mainUri, mainSource );
+
+		const auto mainDiags = client->diagnostics( mainUri );
+		for( const DiagnosticView& diagnostic : mainDiags ) {
+			EXPECT_EQ( diagnostic.message.find( "uranite.nonexistent" ), std::string::npos );
+		}
+
+		const auto moduleDiags = client->diagnostics( moduleUri );
+		ASSERT_FALSE( moduleDiags.empty() );
+		bool foundImportedDiagnostic = false;
+		for( const DiagnosticView& diagnostic : moduleDiags ) {
+			if( diagnostic.message.find( "no module named" ) == std::string::npos ||
+				diagnostic.message.find( "uranite.nonexistent" ) == std::string::npos ) {
+				continue;
+			}
+			foundImportedDiagnostic = true;
+			EXPECT_EQ( diagnostic.startLine, 2u );
+		}
+		EXPECT_TRUE( foundImportedDiagnostic );
+
+		{
+			std::ofstream file( modulePath );
+			ASSERT_TRUE( file.is_open() );
+			file << fixedModule;
+		}
+		client->sendNotification( "workspace/didChangeWatchedFiles", fmt::format(
+			R"({{"changes":[{{"uri":"{}","type":2}}]}})", moduleUri ) );
+		client->stepOnce();
+		EXPECT_TRUE( client->diagnostics( mainUri ).empty() );
+		EXPECT_TRUE( client->diagnostics( moduleUri ).empty() );
+	}
+
 	TEST_F( LspClientE2e, StdlibFunctionHoverAndDefinitionIgnoreInjectedAstSpans ) {
 		std::unique_ptr<LspTestClient> client = this->vscode();
 		const std::string uri = "file:///tmp/uranite-e2e-stdlib-usage.urn";
@@ -4211,9 +4276,7 @@ TEST_F( LspClientE2e, ModifiersInsideClassBody ) {
 			"from uranite.io import puts\n"
 			"from uranite.collection import ArrayList\n"
 			"from uranite.functions.builtin import enumerate\n"
-			"from uranite.testing import {\n"
-			"\tassertBetween,\n"
-			"}\n"
+			"from uranite.testing.assertions import assertBetween\n"
 			"\n"
 			"public function main() -> Void:\n"
 			"\tArrayList<Int> items = [ 1, 2 ]\n"
@@ -4237,7 +4300,7 @@ TEST_F( LspClientE2e, ModifiersInsideClassBody ) {
 			ASSERT_NE( item, nullptr ) << "missing imported completion: " << name << " count=" << result.items.size();
 			EXPECT_FALSE( item->detail.empty() );
 			EXPECT_FALSE( item->documentation.empty() );
-			EXPECT_FALSE( item->hasAdditionalEdits );
+			EXPECT_FALSE( item->hasAdditionalEdits ) << name;
 		}
 
 		const auto existingIdentifier = client->posOf( uri, "puts( \"ready\"", 4 );
@@ -4416,24 +4479,24 @@ TEST_F( LspClientE2e, ModifiersInsideClassBody ) {
 		const std::string source =
 			"package e2e\n"
 			"\n"
-			"from uranite.async.epoll import epollAdd\n"
+			"from uranite.concurrent.async.epoll import epollAdd\n"
 			"\n"
 			"public function main() -> Void:\n"
 			"\tepollAdd( 1, 2, 3 )\n";
 		client->open( uri, source );
 		EXPECT_TRUE( client->diagnostics( uri ).empty() );
 
-		const auto importPosition = client->posOf( uri, "from uranite.async.epoll import epollAdd", 34 );
+		const auto importPosition = client->posOf( uri, "from uranite.concurrent.async.epoll import epollAdd", 45 );
 		const auto usagePosition = client->posOf( uri, "epollAdd(", 2 );
 		const HoverView importHover = client->hover( uri, importPosition.first, importPosition.second );
 		const HoverView usageHover = client->hover( uri, usagePosition.first, usagePosition.second );
 		ASSERT_TRUE( importHover.valid );
 		ASSERT_TRUE( usageHover.valid );
 		EXPECT_EQ( importHover.value, usageHover.value );
-		EXPECT_NE( importHover.value.find( "```uranite\npublic function uranite.async.epoll.epollAdd\n```" ), std::string::npos );
+		EXPECT_NE( importHover.value.find( "```uranite\npublic function uranite.concurrent.async.epoll.epollAdd\n```" ), std::string::npos );
 		EXPECT_NE( importHover.value.find( "### Complexity\n- **Space** `O(1)`\n- **Time** `O(1)`" ), std::string::npos );
 		EXPECT_NE( importHover.value.find( "### Parameters\n- `epfd`" ), std::string::npos );
-		EXPECT_NE( importHover.value.find( "### Raises\n- `uranite.async.errors.AsyncRuntimeError`" ), std::string::npos );
+		EXPECT_NE( importHover.value.find( "### Raises\n- `uranite.concurrent.async.errors.AsyncRuntimeError`" ), std::string::npos );
 		EXPECT_NE( importHover.value.find( "Register a file descriptor with an epoll instance" ), std::string::npos );
 	}
 
