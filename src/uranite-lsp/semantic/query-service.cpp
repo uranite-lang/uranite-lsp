@@ -1423,9 +1423,6 @@ namespace uranite::lsp::semantic {
 			if( auto classType = std::dynamic_pointer_cast<uranite::semantic::ClassType>( type ) ) {
 				addTypeRelation( metadata.extendsRelations, classType->baseClass );
 				for( const auto& interfaceType : classType->interfaces ) addTypeRelation( metadata.implementsRelations, interfaceType );
-				if( classType->astDeclaration != nullptr ) {
-					for( const std::string& trait : classType->astDeclaration->usedTraits ) addRelation( metadata.usesRelations, trait );
-				}
 			}
 			else if( auto enumType = std::dynamic_pointer_cast<uranite::semantic::EnumType>( type ) ) {
 				addTypeRelation( metadata.extendsRelations, enumType->baseClass );
@@ -1433,11 +1430,6 @@ namespace uranite::lsp::semantic {
 			}
 			else if( auto interfaceType = std::dynamic_pointer_cast<uranite::semantic::InterfaceType>( type ) ) {
 				for( const auto& parent : interfaceType->parentInterfaces ) addTypeRelation( metadata.extendsRelations, parent );
-			}
-			else if( auto structType = std::dynamic_pointer_cast<uranite::semantic::StructType>( type ) ) {
-				if( structType->astDeclaration != nullptr ) {
-					for( const std::string& trait : structType->astDeclaration->usedTraits ) addRelation( metadata.usesRelations, trait );
-				}
 			}
 			std::vector<std::string> declarationExtends;
 			std::vector<std::string> declarationImplements;
@@ -2617,10 +2609,46 @@ namespace uranite::lsp::semantic {
 		    context.kind != cst::CompletionContextKind::ImportPath &&
 		    context.kind != cst::CompletionContextKind::ImportSymbol &&
 		    context.kind != cst::CompletionContextKind::MemberAccess ) {
+			// Symbols the document already imports.  The module graph canonicalizes
+			// each exported symbol to the shortest re-export, which may differ from
+			// the module named by the document's own import statement, so comparing
+			// module paths alone is not enough to decide whether a symbol is already
+			// in scope.
+			std::set<std::string> importedSymbols;
+			if( this->result != nullptr && this->result->program != nullptr ) {
+				for( const ast::nodes::ImportDeclarationSharedPointer& importDecl : this->result->program->imports ) {
+					if( importDecl == nullptr ) continue;
+					if( importDecl->isFromImport && importDecl->importAll ) {
+						std::string moduleName;
+						for( std::size_t i = 0; i < importDecl->path.size(); i++ ) {
+							if( i > 0 ) moduleName += ".";
+							moduleName += importDecl->path[ i ];
+						}
+						if( moduleName.empty() == false ) {
+							for( const ModuleGraph::ExportInfo& info : this->moduleGraph->exportedSymbolInfos( moduleName ) ) {
+								importedSymbols.insert( info.name );
+							}
+						}
+						continue;
+					}
+					if( importDecl->isFromImport == false ) {
+						if( importDecl->path.empty() == false ) {
+							importedSymbols.insert( importDecl->alias.empty() ? importDecl->path.back() : importDecl->alias );
+						}
+						continue;
+					}
+					for( const ast::nodes::ImportItem& importItem : importDecl->importItems ) {
+						importedSymbols.insert( importItem.name );
+						if( importItem.alias.empty() == false ) importedSymbols.insert( importItem.alias );
+					}
+				}
+			}
+
 			for( const auto& entry : this->moduleGraph->allExportedSymbols() ) {
 				const std::string& symbolName = entry.first;
 				const std::string& moduleName = entry.second;
 				if( prefixMatch( symbolName ) == false ) continue;
+				if( importedSymbols.count( symbolName ) > 0 ) continue;
 				const auto edit = this->autoImportEdit( moduleName, symbolName );
 				if( edit.has_value() == false ) continue;
 
