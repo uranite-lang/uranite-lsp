@@ -58,7 +58,10 @@ namespace uranite::lsp::semantic {
 	struct FrontendResult {
 		std::shared_ptr<ast::nodes::Program> program;
 		std::shared_ptr<uranite::semantic::Analyzer> analyzer;
+		/** @brief Diagnostics owned by the analyzed document. */
 		diagnostic::Engine diagnostics;
+		/** @brief Diagnostics owned by imported source files (published there). */
+		diagnostic::Engine importedDiagnostics;
 		std::shared_ptr<SymbolIndex> symbolIndex;
 		std::unordered_map<std::string, std::vector<uranite::semantic::SymbolSharedPointer>> moduleSymbols;
 		std::unordered_map<std::string, uranite::semantic::TypeSharedPointer> moduleTypes;
