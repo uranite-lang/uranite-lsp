@@ -135,7 +135,8 @@ namespace uranite::lsp::cst {
 
 						// Complete type names after heritage keywords even when an
 					// incomplete declaration falls out of the CST type node.
-					for( const std::string& keyword : { "extends ", "implements " } ) {
+					static const std::string heritageKeywords[] = { "extends ", "implements " };
+					for( const std::string& keyword : heritageKeywords ) {
 						const std::size_t position = trimmed.find( keyword );
 						if( position != std::string::npos && col >= first + position + keyword.size() ) {
 							result.kind = CompletionContextKind::TypeAnnotation;
