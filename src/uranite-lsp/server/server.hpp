@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "uranite-lsp/cst/query-set.hpp"
@@ -67,6 +68,8 @@ namespace uranite::lsp::server {
 			std::shared_ptr<semantic::ModuleGraph> moduleGraph;
 			std::string positionEncoding = "utf-16";
 			std::map<std::string, std::shared_ptr<semantic::FrontendResult>> analysisResults;
+			// Source URIs each open document last published (or cleared).
+			std::map<std::string, std::set<std::string>> publishedDiagnosticUris;
 
 			bool readAndDispatch( bool flush );
 			void handle( const jsonrpc::Message& msg );
@@ -74,6 +77,8 @@ namespace uranite::lsp::server {
 			void runAnalysis( const std::string& uri );
 			void invalidateAndReanalyzeOpenDocuments();
 			void analyzeAndPublish( const std::string& uri, const std::string& text, uint64_t generation );
+			void publishDiagnostics( const std::string& documentUri, std::map<std::string, llvm::json::Array> diagnosticsByUri );
+			void forgetDiagnostics( const std::string& documentUri );
 	};
 
 } // namespace uranite::lsp::server
